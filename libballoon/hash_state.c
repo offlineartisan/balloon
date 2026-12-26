@@ -147,16 +147,16 @@ hash_state_mix (struct hash_state *s)
 {
   int error;
   uint64_t neighbor;
+  const size_t n_blocks = s->n_blocks;
+  const bool pow2 = (n_blocks != 0) && ((n_blocks & (n_blocks - 1)) == 0);
+  const uint64_t mask = (uint64_t)(n_blocks - 1);
+  uint8_t * const base = s->buffer;
+  const uint8_t *prev_block = base + (BLOCK_SIZE * (n_blocks - 1));
+  uint8_t *cur_block = base;
   
   // Simplest design: hash in place with one buffer
-  for (size_t i = 0; i < s->n_blocks; i++) {
-    uint8_t *cur_block = block_index (s, i);
-
+  for (size_t i = 0; i < n_blocks; i++) {
     const uint8_t *blocks[2+N_NEIGHBORS];
-
-    // Hash in the previous block (or the last block if this is
-    // the first block of the buffer).
-    const uint8_t *prev_block = i ? cur_block - BLOCK_SIZE : block_last (s);
 
     blocks[0] = prev_block;
     blocks[1] = cur_block;
@@ -166,12 +166,16 @@ hash_state_mix (struct hash_state *s)
       // Get next neighbor
       if ((error = bitstream_rand_uint64 (&s->bstream, &neighbor)))
         return error;
-      blocks[n] = block_index (s, neighbor % s->n_blocks);
+      size_t idx = pow2 ? (size_t)(neighbor & mask) : (size_t)(neighbor % n_blocks);
+      blocks[n] = base + (BLOCK_SIZE * idx);
     }
 
     // Hash value of neighbors into temp buffer.
     if ((error = compress (&s->counter, cur_block, blocks, 2+N_NEIGHBORS)))
       return error;
+
+    prev_block = cur_block;
+    cur_block += BLOCK_SIZE;
   }
   s->has_mixed = true;
   return ERROR_NONE;

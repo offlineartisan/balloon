@@ -31,11 +31,25 @@ compress (uint64_t *counter, uint8_t *out, const uint8_t *blocks[], size_t block
   // each compression function call to prevent state reuse.
 
   SHA256_CTX ctx;
-  uint8_t temp[8];
-
   if (!SHA256_Init (&ctx))
     return ERROR_OPENSSL_HASH;
 
+  if (blocks_to_comp <= 2 + N_NEIGHBORS) {
+    uint8_t msg[8 + (2 + N_NEIGHBORS) * BLOCK_SIZE];
+    uint64_to_littleend_bytes (msg, 8, *counter);
+    for (size_t i = 0; i < blocks_to_comp; i++) {
+      memcpy (msg + 8 + i * BLOCK_SIZE, blocks[i], BLOCK_SIZE);
+    }
+    if (!SHA256_Update (&ctx, msg, 8 + blocks_to_comp * BLOCK_SIZE))
+      return ERROR_OPENSSL_HASH;
+    if (!SHA256_Final (out, &ctx))
+      return ERROR_OPENSSL_HASH;
+
+    *counter += 1;
+    return ERROR_NONE;
+  }
+
+  uint8_t temp[8];
   uint64_to_littleend_bytes (temp, 8, *counter);
   if (!SHA256_Update (&ctx, temp, 8))
     return ERROR_OPENSSL_HASH;

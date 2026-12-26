@@ -25,18 +25,21 @@
 
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 
+static const uint8_t bitstream_zero_block[BITSTREAM_BUF_SIZE];
+
 int
 bitstream_init (struct bitstream *b)
 {
   if (!SHA256_Init(&b->c))
     return ERROR_OPENSSL_HASH;
   b->initialized = false;
+  b->zeros = NULL;
+  b->buf_pos = 0;
+  b->buf_len = 0;
 
   b->ctx = EVP_CIPHER_CTX_new ();
-
-  if (!(b->zeros = malloc (BITSTREAM_BUF_SIZE * sizeof (uint8_t))))
-    return ERROR_MALLOC;
-  memset (b->zeros, 0, BITSTREAM_BUF_SIZE);
+  if (!b->ctx)
+    return ERROR_OPENSSL_AES;
 
   return ERROR_NONE;
 }
@@ -50,8 +53,6 @@ bitstream_free (struct bitstream *b)
     return ERROR_OPENSSL_AES;
 
   EVP_CIPHER_CTX_free (b->ctx);
-
-  free (b->zeros);
 
   return ERROR_NONE;
 }
@@ -100,10 +101,23 @@ encrypt_partial (struct bitstream *b, void *outp, int to_encrypt)
 {
   int encl;
   // Encrypt directly into the output buffer
-  if (!EVP_EncryptUpdate (b->ctx, outp, &encl, b->zeros, to_encrypt))
+  if (!EVP_EncryptUpdate (b->ctx, outp, &encl, bitstream_zero_block, to_encrypt))
     return ERROR_OPENSSL_AES;
 
   return ERROR_NONE;
+}
+
+static inline uint64_t
+load_le64 (const uint8_t *p)
+{
+  return ((uint64_t)p[0])
+       | ((uint64_t)p[1] << 8)
+       | ((uint64_t)p[2] << 16)
+       | ((uint64_t)p[3] << 24)
+       | ((uint64_t)p[4] << 32)
+       | ((uint64_t)p[5] << 40)
+       | ((uint64_t)p[6] << 48)
+       | ((uint64_t)p[7] << 56);
 }
 
 int 
@@ -113,16 +127,34 @@ bitstream_fill_buffer (struct bitstream *b, void *out, size_t outlen)
   if (!b->initialized)
     return ERROR_BITSTREAM_UNINITIALIZED;
 
+  uint8_t *dst = (uint8_t *)out;
   size_t total = 0;
-  while (total < outlen) {
-    const int to_encrypt = MIN(outlen - total, BITSTREAM_BUF_SIZE);
-    if ((error = encrypt_partial (b, out + total, to_encrypt)))
-      return error;
 
-    total += to_encrypt;
+  if (b->buf_pos < b->buf_len) {
+    size_t avail = b->buf_len - b->buf_pos;
+    size_t take = MIN (outlen, avail);
+    memcpy (dst, b->buf + b->buf_pos, take);
+    b->buf_pos += take;
+    total += take;
   }
 
-  assert (((size_t)total) == outlen);
+  while (outlen - total >= BITSTREAM_BUF_SIZE) {
+    if ((error = encrypt_partial (b, dst + total, BITSTREAM_BUF_SIZE)))
+      return error;
+    total += BITSTREAM_BUF_SIZE;
+  }
+
+  if (total < outlen) {
+    if ((error = encrypt_partial (b, b->buf, BITSTREAM_BUF_SIZE)))
+      return error;
+    size_t rem = outlen - total;
+    memcpy (dst + total, b->buf, rem);
+    b->buf_pos = rem;
+    b->buf_len = BITSTREAM_BUF_SIZE;
+    total += rem;
+  }
+
+  assert (total == outlen);
   return ERROR_NONE;
 }
 
@@ -130,14 +162,21 @@ bitstream_fill_buffer (struct bitstream *b, void *out, size_t outlen)
 int
 bitstream_rand_uint64 (struct bitstream *b, uint64_t *out)
 {
-  int error; 
-  const int n_bytes = 8;
-  uint8_t buf[n_bytes];
+  if (!b->initialized)
+    return ERROR_BITSTREAM_UNINITIALIZED;
 
-  if ((error = bitstream_fill_buffer (b, buf, n_bytes)))
+  if (b->buf_len - b->buf_pos >= 8) {
+    *out = load_le64 (b->buf + b->buf_pos);
+    b->buf_pos += 8;
+    return ERROR_NONE;
+  }
+
+  int error;
+  uint8_t buf[8];
+  if ((error = bitstream_fill_buffer (b, buf, 8)))
     return error;
 
-  *out = bytes_to_littleend_uint64 (buf, n_bytes);
+  *out = load_le64 (buf);
   return ERROR_NONE;
 }
 
